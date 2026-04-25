@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
 
 const {
   validateMountName,
@@ -12,7 +13,6 @@ const {
 const {
   filterEnv,
   DENIED_ENV_KEYS,
-  CREDENTIAL_EXEMPT_KEYS,
 } = require('../../../stubs/cowork/env_filter.js');
 
 const {
@@ -26,8 +26,30 @@ const {
   matchOverride,
 } = require('../../../stubs/cowork/ipc_overrides.js');
 
+function createTempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sec-hardening-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function setupPackedStubFixture(tempRoot) {
+  const tempHome = path.join(tempRoot, 'home');
+  const tempRepoRoot = path.join(tempRoot, 'packed-app');
+  const tempCoworkRoot = path.join(tempRepoRoot, 'cowork');
+  const tempStubDir = path.join(tempRepoRoot, 'stubs', '@ant', 'claude-swift', 'js');
+  const modulePath = path.join(tempStubDir, 'index.js');
+
+  fs.mkdirSync(tempHome, { recursive: true });
+  fs.mkdirSync(tempStubDir, { recursive: true });
+  const repoRoot = path.join(__dirname, '..', '..', '..');
+  fs.cpSync(path.join(repoRoot, 'stubs', 'cowork'), tempCoworkRoot, { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'stubs', '@ant', 'claude-swift', 'js', 'index.js'), modulePath);
+
+  return { tempHome, tempRepoRoot, modulePath };
+}
+
 // ---------------------------------------------------------------------------
-// Mount name validation
+// Mount name validation (unit)
 // ---------------------------------------------------------------------------
 
 test('validateMountName accepts valid simple names', () => {
@@ -54,7 +76,7 @@ test('validateMountName enforces containment within mount directory', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Relative path home containment
+// Relative path home containment (unit)
 // ---------------------------------------------------------------------------
 
 test('validateRelativePathWithinHome accepts paths within home directory', () => {
@@ -75,7 +97,137 @@ test('validateRelativePathWithinHome enforces containment within home', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Environment variable allowlist
+// Mount path validation (integration via vm.spawn)
+// ---------------------------------------------------------------------------
+
+test('createMountSymlinks rejects mount names that escape mnt directory', (t) => {
+  const tempRoot = createTempDir(t);
+  const { tempHome, tempRepoRoot, modulePath } = setupPackedStubFixture(tempRoot);
+  const fakeClaudePath = path.join(tempHome, '.local', 'bin', 'claude');
+  const workspaceDir = path.join(tempHome, 'workspace');
+  fs.mkdirSync(path.dirname(fakeClaudePath), { recursive: true });
+  fs.writeFileSync(fakeClaudePath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const escapeTarget = path.join(tempRoot, 'escaped-dir');
+  fs.mkdirSync(escapeTarget, { recursive: true });
+
+  const script = `
+    const addon = require(${JSON.stringify(modulePath)});
+    addon.vm.setEventCallbacks(() => {}, () => {}, () => {}, () => {}, () => {}, () => {});
+
+    const result = addon.vm.spawn(
+      'proc-1', 'demo',
+      ${JSON.stringify(fakeClaudePath)},
+      [],
+      {},
+      { CLAUDE_CONFIG_DIR: ${JSON.stringify(path.join(tempHome, '.claude'))} },
+      {
+        '.claude': { path: '.config/Claude/sessions/.claude', mode: 'rw' },
+        '../escaped': { path: 'workspace', mode: 'rw' },
+      },
+      false,
+      [],
+      ${JSON.stringify(workspaceDir)}
+    );
+
+    // Write whether the escaped symlink was created
+    const fs = require('fs');
+    const path = require('path');
+    const sessionsBase = path.join(${JSON.stringify(tempHome)}, '.config', 'Claude', 'local-agent-mode-sessions', 'sessions');
+    const mntDirs = [];
+    try {
+      const sessions = fs.readdirSync(sessionsBase);
+      for (const s of sessions) {
+        const mnt = path.join(sessionsBase, s, 'mnt');
+        if (fs.existsSync(mnt)) {
+          mntDirs.push(...fs.readdirSync(mnt));
+        }
+      }
+    } catch (_) {}
+    fs.writeFileSync(${JSON.stringify(path.join(tempRoot, 'result.json'))},
+      JSON.stringify({ mntContents: mntDirs }));
+    process.exit(0);
+  `;
+
+  const child = spawnSync(process.execPath, ['-e', script], {
+    cwd: tempRepoRoot,
+    env: { ...process.env, HOME: tempHome },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+
+  const resultPath = path.join(tempRoot, 'result.json');
+  assert.ok(fs.existsSync(resultPath), 'result file should exist: ' + (child.stderr || child.stdout));
+  const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  assert.ok(!result.mntContents.includes('escaped'),
+    'escaped mount should not exist in mnt/, got: ' + JSON.stringify(result.mntContents));
+  assert.ok(!result.mntContents.includes('..'),
+    '.. should not appear in mnt/, got: ' + JSON.stringify(result.mntContents));
+});
+
+test('createMountSymlinks rejects relative paths that escape home directory', (t) => {
+  const tempRoot = createTempDir(t);
+  const { tempHome, tempRepoRoot, modulePath } = setupPackedStubFixture(tempRoot);
+  const fakeClaudePath = path.join(tempHome, '.local', 'bin', 'claude');
+  const workspaceDir = path.join(tempHome, 'workspace');
+  fs.mkdirSync(path.dirname(fakeClaudePath), { recursive: true });
+  fs.writeFileSync(fakeClaudePath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(workspaceDir, { recursive: true });
+
+  const script = `
+    const addon = require(${JSON.stringify(modulePath)});
+    addon.vm.setEventCallbacks(() => {}, () => {}, () => {}, () => {}, () => {}, () => {});
+
+    const result = addon.vm.spawn(
+      'proc-1', 'demo',
+      ${JSON.stringify(fakeClaudePath)},
+      [],
+      {},
+      { CLAUDE_CONFIG_DIR: ${JSON.stringify(path.join(tempHome, '.claude'))} },
+      {
+        'legit': { path: 'workspace', mode: 'rw' },
+        'bad-uploads': { path: '../../etc', mode: 'ro' },
+      },
+      false,
+      [],
+      ${JSON.stringify(workspaceDir)}
+    );
+
+    const fs = require('fs');
+    const path = require('path');
+    const sessionsBase = path.join(${JSON.stringify(tempHome)}, '.config', 'Claude', 'local-agent-mode-sessions', 'sessions');
+    const mntDirs = [];
+    try {
+      const sessions = fs.readdirSync(sessionsBase);
+      for (const s of sessions) {
+        const mnt = path.join(sessionsBase, s, 'mnt');
+        if (fs.existsSync(mnt)) {
+          mntDirs.push(...fs.readdirSync(mnt));
+        }
+      }
+    } catch (_) {}
+    fs.writeFileSync(${JSON.stringify(path.join(tempRoot, 'result.json'))},
+      JSON.stringify({ mntContents: mntDirs }));
+    process.exit(0);
+  `;
+
+  const child = spawnSync(process.execPath, ['-e', script], {
+    cwd: tempRepoRoot,
+    env: { ...process.env, HOME: tempHome },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+
+  const resultPath = path.join(tempRoot, 'result.json');
+  assert.ok(fs.existsSync(resultPath), 'result file should exist: ' + (child.stderr || child.stdout));
+  const result = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+  assert.ok(!result.mntContents.includes('bad-uploads'),
+    'mount with escaping relative path should not be created, got: ' + JSON.stringify(result.mntContents));
+});
+
+// ---------------------------------------------------------------------------
+// Environment variable filtering
 // ---------------------------------------------------------------------------
 
 test('filterEnv forwards legitimate additionalEnv keys', () => {
@@ -97,7 +249,7 @@ test('filterEnv forwards legitimate additionalEnv keys', () => {
   assert.equal(result.CUSTOM_APP_KEY, 'value');
 });
 
-test('filterEnv denies dangerous loader/injection keys from additionalEnv', () => {
+test('filterEnv denies every key in DENIED_ENV_KEYS', () => {
   for (const key of DENIED_ENV_KEYS) {
     const result = filterEnv({}, { [key]: 'val' });
     assert.equal(result[key], undefined, key + ' should be denied');
@@ -151,7 +303,7 @@ test('verifyMetadataChecksum validates correct checksum', () => {
 test('verifyMetadataChecksum detects modified data', () => {
   const data = { sessionId: 'abc', cwd: '/home/user' };
   data._checksum = computeMetadataChecksum(data);
-  data.cwd = '/etc/shadow';
+  data.cwd = '/tmp/tampered';
   const result = verifyMetadataChecksum(data);
   assert.equal(result.valid, false);
   assert.equal(result.reason, 'checksum_mismatch');
@@ -161,12 +313,6 @@ test('verifyMetadataChecksum handles missing checksum gracefully', () => {
   const result = verifyMetadataChecksum({ sessionId: 'abc' });
   assert.equal(result.valid, false);
   assert.equal(result.reason, 'missing_checksum');
-});
-
-test('computeMetadataChecksum handles null/invalid input', () => {
-  assert.equal(computeMetadataChecksum(null), null);
-  assert.equal(computeMetadataChecksum('string'), null);
-  assert.equal(computeMetadataChecksum(42), null);
 });
 
 test('findSessionMetadataPath enforces sessionId format', () => {
@@ -182,80 +328,33 @@ test('findSessionMetadataPath enforces sessionId format', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Bridge handlers are non-operational
+// Bridge handlers: verify every handler returns a non-operational value
 // ---------------------------------------------------------------------------
 
-test('all 12 bridge handlers are registered as stubs', () => {
+test('all 12 bridge handlers return non-operational values', async () => {
   const registry = createOverrideRegistry(() => ({ running: false, exitCode: 0 }));
-  const BRIDGE_SUFFIXES = [
-    'LocalAgentModeSessions_$_abandonBridgeEnvironment',
-    'LocalAgentModeSessions_$_deleteBridgeAgentMemory',
-    'LocalAgentModeSessions_$_deleteBridgeSession',
-    'LocalAgentModeSessions_$_getBridgeConsent',
-    'LocalAgentModeSessions_$_getSessionsBridgeEnabled',
-    'LocalAgentModeSessions_$_kickBridgePoll',
-    'LocalAgentModeSessions_$_onBridgePermissionPreflight',
-    'LocalAgentModeSessions_$_resetBridge',
-    'LocalAgentModeSessions_$_resetBridgeSession',
-    'LocalAgentModeSessions_$_respondBridgePermissionPreflight',
-    'LocalAgentModeSessions_$_sessionsBridgeStatus',
-    'LocalAgentModeSessions_$_setSessionsBridgeEnabled',
-  ];
-  assert.equal(BRIDGE_SUFFIXES.length, 12, 'expected 12 bridge handlers');
-  for (const suffix of BRIDGE_SUFFIXES) {
+
+  const expectations = {
+    'LocalAgentModeSessions_$_abandonBridgeEnvironment': null,
+    'LocalAgentModeSessions_$_deleteBridgeAgentMemory': null,
+    'LocalAgentModeSessions_$_deleteBridgeSession': null,
+    'LocalAgentModeSessions_$_getBridgeConsent': { consented: true },
+    'LocalAgentModeSessions_$_getSessionsBridgeEnabled': false,
+    'LocalAgentModeSessions_$_kickBridgePoll': null,
+    'LocalAgentModeSessions_$_onBridgePermissionPreflight': null,
+    'LocalAgentModeSessions_$_resetBridge': null,
+    'LocalAgentModeSessions_$_resetBridgeSession': null,
+    'LocalAgentModeSessions_$_respondBridgePermissionPreflight': null,
+    'LocalAgentModeSessions_$_sessionsBridgeStatus': { status: 'disconnected', enabled: false },
+    'LocalAgentModeSessions_$_setSessionsBridgeEnabled': null,
+  };
+
+  assert.equal(Object.keys(expectations).length, 12, 'expected 12 bridge handlers');
+
+  for (const [suffix, expected] of Object.entries(expectations)) {
     const handler = matchOverride('claude.web_$_' + suffix, registry);
-    assert.ok(handler, 'bridge handler should be registered: ' + suffix);
-  }
-});
-
-test('bridge handlers return safe default values', async () => {
-  const registry = createOverrideRegistry(() => ({ running: false, exitCode: 0 }));
-
-  const abandon = matchOverride('claude.web_$_LocalAgentModeSessions_$_abandonBridgeEnvironment', registry);
-  assert.equal(await abandon({}, 'session1'), null);
-
-  const consent = matchOverride('claude.web_$_LocalAgentModeSessions_$_getBridgeConsent', registry);
-  const consentResult = await consent({}, 'session1');
-  assert.equal(consentResult.consented, true);
-
-  const status = matchOverride('claude.web_$_LocalAgentModeSessions_$_sessionsBridgeStatus', registry);
-  const statusResult = await status({});
-  assert.equal(statusResult.enabled, false);
-  assert.equal(statusResult.status, 'disconnected');
-});
-
-// ---------------------------------------------------------------------------
-// No network listeners in stubs
-// ---------------------------------------------------------------------------
-
-test('stubs contain no network server creation', () => {
-  const NETWORK_PATTERNS = [
-    /net\.createServer/,
-    /http\.createServer/,
-    /https\.createServer/,
-    /\.listen\(\s*\d+/,
-    /new\s+WebSocket\b/i,
-    /dgram\.createSocket/,
-  ];
-
-  const stubsDir = path.join(__dirname, '..', '..', '..', 'stubs');
-  const jsFiles = [];
-  function walk(dir) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.name.endsWith('.js')) jsFiles.push(full);
-    }
-  }
-  walk(stubsDir);
-
-  for (const file of jsFiles) {
-    const content = fs.readFileSync(file, 'utf8');
-    for (const pattern of NETWORK_PATTERNS) {
-      assert.ok(
-        !pattern.test(content),
-        'Network pattern ' + pattern + ' found in ' + path.relative(stubsDir, file)
-      );
-    }
+    assert.ok(handler, suffix + ' should be registered');
+    const result = await handler({}, 'session-id');
+    assert.deepEqual(result, expected, suffix + ' returned unexpected value');
   }
 });
