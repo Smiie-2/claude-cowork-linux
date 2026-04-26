@@ -249,11 +249,29 @@ test('filterEnv forwards legitimate additionalEnv keys', () => {
   assert.equal(result.CUSTOM_APP_KEY, 'value');
 });
 
-test('filterEnv denies every key in DENIED_ENV_KEYS', () => {
-  for (const key of DENIED_ENV_KEYS) {
+test('filterEnv denies dangerous loader and injection keys', () => {
+  const expectedDenied = [
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'LD_AUDIT',
+    'NODE_OPTIONS',
+    'PYTHONPATH',
+    'PYTHONSTARTUP',
+    'RUBYOPT',
+    'RUBYLIB',
+    'PERL5OPT',
+    'PERL5LIB',
+    'BASH_ENV',
+    'ENV',
+    'SHELLOPTS',
+  ];
+  for (const key of expectedDenied) {
+    assert.ok(DENIED_ENV_KEYS.has(key), key + ' should be in DENIED_ENV_KEYS');
     const result = filterEnv({}, { [key]: 'val' });
-    assert.equal(result[key], undefined, key + ' should be denied');
+    assert.equal(result[key], undefined, key + ' should be denied by filterEnv');
   }
+  assert.equal(DENIED_ENV_KEYS.size, expectedDenied.length,
+    'DENIED_ENV_KEYS should contain exactly ' + expectedDenied.length + ' entries');
 });
 
 test('filterEnv denies credential-pattern keys except exempt ones', () => {
