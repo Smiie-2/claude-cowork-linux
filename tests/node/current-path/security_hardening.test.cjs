@@ -12,7 +12,8 @@ const {
 
 const {
   filterEnv,
-  DENIED_ENV_KEYS,
+  ADDITIONAL_ENV_ALLOWLIST,
+  ADDITIONAL_ENV_PREFIX_ALLOWLIST,
 } = require('../../../stubs/cowork/env_filter.js');
 
 const {
@@ -230,59 +231,39 @@ test('createMountSymlinks rejects relative paths that escape home directory', (t
 // Environment variable filtering
 // ---------------------------------------------------------------------------
 
-test('filterEnv forwards legitimate additionalEnv keys', () => {
-  const result = filterEnv({}, {
-    CLAUDE_CODE_OAUTH_TOKEN: 'tok',
-    ANTHROPIC_BASE_URL: 'https://api.anthropic.com',
-    CLAUDE_CONFIG_DIR: '/some/path',
-    AWS_ACCESS_KEY_ID: 'AKIA...',
-    AWS_SECRET_ACCESS_KEY: 'secret',
-    VERTEX_PROJECT: 'my-project',
-    CUSTOM_APP_KEY: 'value',
-  });
-  assert.equal(result.CLAUDE_CODE_OAUTH_TOKEN, 'tok');
-  assert.equal(result.ANTHROPIC_BASE_URL, 'https://api.anthropic.com');
-  assert.equal(result.CLAUDE_CONFIG_DIR, '/some/path');
-  assert.equal(result.AWS_ACCESS_KEY_ID, 'AKIA...');
-  assert.equal(result.AWS_SECRET_ACCESS_KEY, 'secret');
-  assert.equal(result.VERTEX_PROJECT, 'my-project');
-  assert.equal(result.CUSTOM_APP_KEY, 'value');
-});
-
-test('filterEnv denies dangerous loader and injection keys', () => {
-  const expectedDenied = [
-    'LD_PRELOAD',
-    'LD_LIBRARY_PATH',
-    'LD_AUDIT',
-    'NODE_OPTIONS',
-    'PYTHONPATH',
-    'PYTHONSTARTUP',
-    'RUBYOPT',
-    'RUBYLIB',
-    'PERL5OPT',
-    'PERL5LIB',
-    'BASH_ENV',
-    'ENV',
-    'SHELLOPTS',
-  ];
-  for (const key of expectedDenied) {
-    assert.ok(DENIED_ENV_KEYS.has(key), key + ' should be in DENIED_ENV_KEYS');
-    const result = filterEnv({}, { [key]: 'val' });
-    assert.equal(result[key], undefined, key + ' should be denied by filterEnv');
+test('filterEnv forwards every key in ADDITIONAL_ENV_ALLOWLIST', () => {
+  const input = {};
+  for (const key of ADDITIONAL_ENV_ALLOWLIST) {
+    input[key] = 'val-' + key;
   }
-  assert.equal(DENIED_ENV_KEYS.size, expectedDenied.length,
-    'DENIED_ENV_KEYS should contain exactly ' + expectedDenied.length + ' entries');
+  const result = filterEnv({}, input);
+  for (const key of ADDITIONAL_ENV_ALLOWLIST) {
+    assert.equal(result[key], 'val-' + key, key + ' should pass through');
+  }
 });
 
-test('filterEnv denies credential-pattern keys except exempt ones', () => {
+test('filterEnv forwards keys matching prefix allowlist', () => {
   const result = filterEnv({}, {
-    CLAUDE_CODE_OAUTH_TOKEN: 'allowed',
-    some_oauth_token: 'denied',
-    ANTHROPIC_AUTH_TOKEN: 'denied',
+    CLAUDE_CUSTOM_SETTING: 'a',
+    ANTHROPIC_CUSTOM_FLAG: 'b',
   });
-  assert.equal(result.CLAUDE_CODE_OAUTH_TOKEN, 'allowed');
-  assert.equal(result.some_oauth_token, undefined);
-  assert.equal(result.ANTHROPIC_AUTH_TOKEN, undefined);
+  assert.equal(result.CLAUDE_CUSTOM_SETTING, 'a');
+  assert.equal(result.ANTHROPIC_CUSTOM_FLAG, 'b');
+});
+
+test('filterEnv rejects additionalEnv keys not in allowlist or prefix list', () => {
+  const result = filterEnv({}, {
+    LD_PRELOAD: 'bad',
+    NODE_OPTIONS: 'bad',
+    PYTHONPATH: 'bad',
+    RANDOM_KEY: 'bad',
+    BASH_ENV: 'bad',
+  });
+  assert.equal(result.LD_PRELOAD, undefined);
+  assert.equal(result.NODE_OPTIONS, undefined);
+  assert.equal(result.PYTHONPATH, undefined);
+  assert.equal(result.RANDOM_KEY, undefined);
+  assert.equal(result.BASH_ENV, undefined);
 });
 
 test('filterEnv forwards base env through ENV_ALLOWLIST only', () => {
@@ -290,6 +271,26 @@ test('filterEnv forwards base env through ENV_ALLOWLIST only', () => {
   assert.equal(result.PATH, '/usr/bin');
   assert.equal(result.HOME, '/home/user');
   assert.equal(result.UNRELATED, undefined);
+});
+
+test('ADDITIONAL_ENV_ALLOWLIST contains expected production keys', () => {
+  const expected = [
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'CLAUDE_CONFIG_DIR',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_BASE_URL',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SESSION_TOKEN',
+    'AWS_REGION',
+    'AWS_DEFAULT_REGION',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'VERTEX_PROJECT',
+    'VERTEX_REGION',
+  ];
+  for (const key of expected) {
+    assert.ok(ADDITIONAL_ENV_ALLOWLIST.has(key), key + ' should be in ADDITIONAL_ENV_ALLOWLIST');
+  }
 });
 
 // ---------------------------------------------------------------------------
